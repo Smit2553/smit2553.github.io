@@ -345,3 +345,176 @@ export async function validateMigrationState(sql: Pick<Sql, "unsafe">, schemaVal
     throw new Error(`Database schema ${schema} is at migration ${version ?? "none"}; expected ${CURRENT_SCHEMA_VERSION}. Run npm run db:migrate.`);
   }
 }
+
+const DEFAULT_DB_STARTUP_TIMEOUT_MS = 90_000;
+const DEFAULT_DB_STARTUP_INITIAL_DELAY_MS = 2_000;
+const DEFAULT_DB_STARTUP_MAX_DELAY_MS = 5_000;
+
+const TRANSIENT_DB_STARTUP_ERROR_CODES = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EPIPE",
+  "CONNECT_TIMEOUT",
+  "CONNECTION_CLOSED",
+  "CONNECTION_ENDED",
+  "CONNECTION_DESTROYED",
+  "57P01",
+  "57P02",
+  "57P03",
+  "08000",
+  "08001",
+  "08003",
+  "08006",
+  "53300",
+]);
+
+export interface DatabaseStartupRetryOptions {
+  timeoutMs?: number;
+  initialDelayMs?: number;
+  maxDelayMs?: number;
+  signal?: AbortSignal;
+  onRetry?: (attempt: number, error: unknown, delayMs: number) => Promise<void> | void;
+}
+
+function getDirectErrorCode(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null || !("code" in error)) {
+    return undefined;
+  }
+
+  const code = (error as { code?: unknown }).code;
+
+  return typeof code === "string" && code.length > 0 ? code : undefined;
+}
+
+function getNestedErrors(error: unknown): unknown[] {
+  if (typeof error !== "object" || error === null) {
+    return [];
+  }
+
+  const nested: unknown[] = [];
+
+  if ("errors" in error && Array.isArray((error as { errors?: unknown }).errors)) {
+    nested.push(...(error as { errors: unknown[] }).errors);
+  }
+
+  if ("cause" in error && (error as { cause?: unknown }).cause !== undefined) {
+    nested.push((error as { cause: unknown }).cause);
+  }
+
+  return nested;
+}
+
+/**
+ * Extracts the first error code from an error, its AggregateError children, or its cause chain.
+ */
+export function getDatabaseErrorCode(error: unknown, maxDepth = 5): string | undefined {
+  if (maxDepth <= 0) {
+    return undefined;
+  }
+
+  const directCode = getDirectErrorCode(error);
+
+  if (directCode) {
+    return directCode;
+  }
+
+  for (const nestedError of getNestedErrors(error)) {
+    const nestedCode = getDatabaseErrorCode(nestedError, maxDepth - 1);
+
+    if (nestedCode) {
+      return nestedCode;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Returns true when an error or any nested cause/AggregateError member represents a transient startup failure.
+ */
+export function isTransientDatabaseStartupError(error: unknown, maxDepth = 5): boolean {
+  if (maxDepth <= 0) {
+    return false;
+  }
+
+  const directCode = getDirectErrorCode(error);
+
+  if (directCode && TRANSIENT_DB_STARTUP_ERROR_CODES.has(directCode)) {
+    return true;
+  }
+
+  for (const nestedError of getNestedErrors(error)) {
+    if (isTransientDatabaseStartupError(nestedError, maxDepth - 1)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function sleepWithAbort(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error("Database startup wait aborted."));
+  }
+
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new Error("Database startup wait aborted."));
+    };
+
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, delayMs);
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Polls `check` with capped exponential backoff until Postgres is reachable or `timeoutMs` elapses.
+ */
+export async function waitForDatabaseReadiness(
+  check: () => Promise<void>,
+  options: DatabaseStartupRetryOptions = {},
+): Promise<void> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_DB_STARTUP_TIMEOUT_MS;
+  const initialDelayMs = options.initialDelayMs ?? DEFAULT_DB_STARTUP_INITIAL_DELAY_MS;
+  const maxDelayMs = options.maxDelayMs ?? DEFAULT_DB_STARTUP_MAX_DELAY_MS;
+  const deadline = Date.now() + timeoutMs;
+  let attempt = 0;
+
+  while (true) {
+    if (options.signal?.aborted) {
+      throw new Error("Database startup wait aborted.");
+    }
+
+    try {
+      await check();
+      return;
+    } catch (error) {
+      attempt += 1;
+
+      if (!isTransientDatabaseStartupError(error)) {
+        throw error;
+      }
+
+      const remainingMs = deadline - Date.now();
+
+      if (remainingMs <= 0) {
+        throw error;
+      }
+
+      const delayMs = Math.min(Math.round(initialDelayMs * Math.pow(1.5, attempt - 1)), maxDelayMs, remainingMs);
+
+      await options.onRetry?.(attempt, error, delayMs);
+      await sleepWithAbort(delayMs, options.signal);
+    }
+  }
+}

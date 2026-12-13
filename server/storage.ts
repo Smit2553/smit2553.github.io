@@ -2,10 +2,12 @@ import postgres, { type Sql } from "postgres";
 import { blogDbSchema, databaseUrl, productionMode } from "./config";
 import {
   databaseConnectionOptions,
+  getDatabaseErrorCode,
   requireSchemaName,
   validateMigrationState,
   validateRequiredConstraints,
   validateRequiredSchema,
+  waitForDatabaseReadiness,
 } from "./database-runtime";
 
 type UnsafeParameters = NonNullable<Parameters<Sql["unsafe"]>[1]>;
@@ -207,7 +209,27 @@ async function run(query: string, params: UnsafeParameters = []): Promise<void> 
 }
 
 export async function initializeStorage(): Promise<void> {
-  await checkStorageReadiness();
+  const abortController = new AbortController();
+  const abortStartup = (): void => abortController.abort();
+  process.once("SIGTERM", abortStartup);
+  process.once("SIGINT", abortStartup);
+
+  try {
+    await waitForDatabaseReadiness(() => checkStorageReadiness(), {
+      signal: abortController.signal,
+      onRetry: async (attempt, error, delayMs) => {
+        const code = getDatabaseErrorCode(error) ?? "unknown";
+        console.warn(
+          `Database not ready yet (attempt ${attempt}, code=${code}); retrying in ${delayMs}ms.`,
+        );
+        await closeStorage().catch(() => undefined);
+      },
+    });
+  } finally {
+    process.off("SIGTERM", abortStartup);
+    process.off("SIGINT", abortStartup);
+  }
+
   await validateRequiredSchema(getSql(), blogDbSchema);
   await validateRequiredConstraints(getSql(), blogDbSchema);
 
